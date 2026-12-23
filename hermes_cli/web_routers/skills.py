@@ -243,10 +243,27 @@ async def search_skills_hub(
         return await asyncio.to_thread(_run)
 
 
+def _resolve_unrevoked_skill(ident: str, profile: Optional[str]):
+    """:func:`_resolve_hub_skill`, raising ``SkillRevoked`` for a skill an install would refuse as revoked."""
+    from tools.skill_revocation import refuse_resolved
+
+    with _config_profile_scope(profile):
+        refuse_resolved(ident)
+        resolved = _resolve_hub_skill(ident, profile)
+        refuse_resolved(ident, resolved[0], resolved[1])
+    return resolved
+
+
 async def _hub_lookup(fn, ident: str, log_msg: str, prefix: str):
-    """Run ``fn`` off-loop; any failure -> 502 ``"<prefix>: <exc>"``, None -> 404."""
+    """Run ``fn`` off-loop; a revoked skill -> 409 with the reason, any other failure -> 502
+    ``"<prefix>: <exc>"``, None -> 404."""
+    from tools.skill_revocation import SkillRevoked
+
     with http_failure(log_msg, 502, prefix):
-        result = await asyncio.to_thread(fn)
+        try:
+            result = await asyncio.to_thread(fn)
+        except SkillRevoked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     if result is None:
         raise HTTPException(status_code=404, detail=f"Skill not found: {ident}")
     return result
@@ -259,7 +276,7 @@ async def preview_skill_hub(identifier: str = "", profile: Optional[str] = None)
     ident = require(identifier, "identifier is required")
 
     def _run():
-        meta, bundle, _src = _resolve_hub_skill(ident, profile)
+        meta, bundle, _src = _resolve_unrevoked_skill(ident, profile)
         if not bundle and not meta:
             return None
 
@@ -306,7 +323,7 @@ async def scan_skill_hub(identifier: str = "", profile: Optional[str] = None):
         # Config scope, not _profile_scope: quarantine + scan resolve through get_hermes_home(),
         # and holding _SKILLS_PROFILE_LOCK across the fetch would stall every dashboard request.
         with _config_profile_scope(profile):
-            meta, bundle, matched_source = _resolve_hub_skill(ident, profile)
+            meta, bundle, matched_source = _resolve_unrevoked_skill(ident, profile)
             if not bundle:
                 return None
 
@@ -393,7 +410,8 @@ async def get_skills(profile: Optional[str] = None):
             locked_dirs, dir_by_name = _locked_index()
         for s in skills:
             s["locked"] = dir_by_name.get(s["name"], s["name"]) in locked_dirs
-            s["enabled"] = s["name"] not in disabled
+            s["enabled"] = s["name"] not in disabled and "revoked" not in s
+            s["description"] = s.get("revoked", s["description"])
             s["usage"] = activity_count(usage.get(s["name"], {}))
             s["provenance"] = (
                 "hub" if s["name"] in hub_names
@@ -450,9 +468,13 @@ async def lock_skill(body: SkillLock, profile: Optional[str] = None):
 @router.put("/api/skills/toggle")
 async def toggle_skill(body: SkillToggle, profile: Optional[str] = None):
     from hermes_cli.skills_config import get_disabled_skills, save_disabled_skills
+    from tools.skills_tool import find_all_skills
 
     def _run():
         with config_write_scope(body.profile or profile):
+            named = [s.get("revoked", "") for s in find_all_skills(skip_disabled=True) if s["name"] == body.name]
+            if body.enabled and named and all(named):  # not when a skill that is not revoked shares the name
+                raise HTTPException(status_code=409, detail=named[0])
             config = load_config()
             disabled = get_disabled_skills(config)
             if body.enabled:
